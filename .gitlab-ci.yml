@@ -88,6 +88,16 @@ deploy_sagemaker:
       export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
       export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
       export AWS_DEFAULT_REGION=$AWS_REGION
+
+      #upgrade pip properly
+      - python -m pip install --upgrade pip setuptools wheel
+
+      # Install dependencies cleanly
+      - pip install --no-cache-dir sagemaker boto3 pandas scikit-learn
+
+      # Debug check 
+      - python -c "import sagemaker; print('Sagemaker Version:',  sagemaker.__version__)"
+      
   rules:
     # Run on push to main branch when error_logs.csv changes
     - if: '$CI_COMMIT_BRANCH == "main"'
