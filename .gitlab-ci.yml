@@ -90,13 +90,13 @@ deploy_sagemaker:
       export AWS_DEFAULT_REGION=$AWS_REGION
 
       #upgrade pip properly
-      - python -m pip install --upgrade pip setuptools wheel
+      python -m pip install --upgrade pip setuptools wheel
 
       # Install dependencies cleanly
-      - pip install --no-cache-dir sagemaker boto3 pandas scikit-learn
+      pip install --no-cache-dir "sagemaker==2.224.0" boto3 pandas scikit-learn
 
       # Debug check 
-      - python -c "import sagemaker; print('Sagemaker Version:',  sagemaker.__version__)"
+      python -c "import sagemaker; print('Sagemaker Installed successfully')"
       
   rules:
     # Run on push to main branch when error_logs.csv changes
