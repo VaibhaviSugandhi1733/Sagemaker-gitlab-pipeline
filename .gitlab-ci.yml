@@ -1,0 +1,199 @@
+
+variables:
+  AWS_REGION: "us-east-1"
+  TF_VERSION: "1.5.7"
+  TF_IN_AUTOMATION: "true"
+  TF_BACKEND_BUCKET: "terraform-remote-sagemaker-vaibhavi"
+  TF_BACKEND_KEY: "sagemaker-logs-poc/terraform.tfstate"
+  PYTHON_VERSION: "3.9"
+
+# Define stages
+stages:
+  - deploy
+  - destroy
+
+# Cache for Terraform plugins and Python dependencies
+.terraform_cache: &terraform_cache
+  cache:
+    key: "${CI_COMMIT_REF_SLUG}-terraform"
+    paths:
+      - terraform/.terraform/
+
+.python_cache: &python_cache
+  cache:
+    key: "${CI_COMMIT_REF_SLUG}-python"
+    paths:
+      - .cache/pip/
+
+# Deploy job - split into two jobs for better separation of concerns
+deploy_infrastructure:
+  stage: deploy
+  image: 
+    name: hashicorp/terraform:$TF_VERSION
+    entrypoint: [""]
+  <<: *terraform_cache
+  before_script:
+    - |
+      # Configure AWS credentials
+      export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+      export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+      export AWS_DEFAULT_REGION=$AWS_REGION
+  rules:
+    # Run on push to main branch when error_logs.csv changes
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      changes:
+        - error_logs.csv
+    # Run on merge requests to main when error_logs.csv changes
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
+      changes:
+        - error_logs.csv
+    # Allow manual trigger on main branch
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+  script:
+    # Install AWS CLI
+    - apk add --no-cache aws-cli bash
+    
+    # Terraform initialization and apply
+    - cd terraform
+    - |
+      terraform init \
+        -backend-config="bucket=$TF_BACKEND_BUCKET" \
+        -backend-config="key=$TF_BACKEND_KEY" \
+        -backend-config="region=$AWS_REGION"
+    - terraform plan -out=tfplan
+    - terraform apply -auto-approve tfplan
+    
+    # Get Terraform outputs and save to artifact
+    - echo "BUCKET_NAME=$(terraform output -raw s3_bucket_name)" >> ../terraform.env
+    - echo "EXECUTION_ROLE=$(terraform output -raw sagemaker_execution_role_arn)" >> ../terraform.env
+    - cd ..
+    
+    # Upload error_logs.csv to S3
+    - source terraform.env
+    - aws s3 cp error_logs.csv s3://$BUCKET_NAME/data/error_logs.csv
+  artifacts:
+    reports:
+      dotenv: terraform.env
+    expire_in: 1 hour
+
+deploy_sagemaker:
+  stage: deploy
+  needs: ["deploy_infrastructure"]
+  image: python:3.9
+  <<: *python_cache
+  before_script:
+    - |
+      # Configure AWS credentials
+      export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+      export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+      export AWS_DEFAULT_REGION=$AWS_REGION
+  rules:
+    # Run on push to main branch when error_logs.csv changes
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      changes:
+        - error_logs.csv
+    # Run on merge requests to main when error_logs.csv changes
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
+      changes:
+        - error_logs.csv
+    # Allow manual trigger on main branch
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+  script:
+    # Install Python dependencies
+    - pip install --upgrade pip
+    - pip install sagemaker boto3 pandas scikit-learn
+    
+    # Train and deploy SageMaker model
+    - export SAGEMAKER_EXECUTION_ROLE=$EXECUTION_ROLE
+    - export S3_BUCKET=$BUCKET_NAME
+    - python train_and_deploy.py
+    
+    # Save endpoint name if created
+    - |
+      if [ -f endpoint_name.txt ]; then
+        ENDPOINT_NAME=$(cat endpoint_name.txt)
+        echo "ENDPOINT_NAME=$ENDPOINT_NAME" >> deploy.env
+        echo "### SageMaker Deployment Complete! 🚀" 
+        echo ""
+        echo "**Endpoint Name:** $ENDPOINT_NAME"
+        echo "**Region:** $AWS_REGION"
+        echo "**S3 Bucket:** $BUCKET_NAME"
+      fi
+  artifacts:
+    reports:
+      dotenv: deploy.env
+    paths:
+      - endpoint_name.txt
+    expire_in: 1 week
+
+# Manual destroy job
+destroy_sagemaker:
+  stage: destroy
+  image: 
+    name: hashicorp/terraform:$TF_VERSION
+    entrypoint: [""]
+  <<: *terraform_cache
+  before_script:
+    - |
+      # Configure AWS credentials
+      export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+      export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+      export AWS_DEFAULT_REGION=$AWS_REGION
+  when: manual
+  allow_failure: false
+  variables:
+    DESTROY_ENDPOINTS: "true"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    # Install required tools
+    - apk add --no-cache aws-cli bash
+    
+    # Delete SageMaker endpoints if requested
+    - |
+      if [ "$DESTROY_ENDPOINTS" = "true" ]; then
+        echo "Listing and deleting SageMaker endpoints..."
+        ENDPOINTS=$(aws sagemaker list-endpoints --name-contains "logs-error-endpoint" --query "Endpoints[*].EndpointName" --output text)
+        
+        if [ -n "$ENDPOINTS" ]; then
+          for endpoint in $ENDPOINTS; do
+            echo "Deleting endpoint: $endpoint"
+            aws sagemaker delete-endpoint --endpoint-name $endpoint || true
+          done
+          echo "Waiting for endpoints to be deleted..."
+          sleep 30
+        else
+          echo "No endpoints found to delete"
+        fi
+      fi
+    
+    # Terraform destroy
+    - cd terraform
+    - |
+      terraform init \
+        -backend-config="bucket=$TF_BACKEND_BUCKET" \
+        -backend-config="key=$TF_BACKEND_KEY" \
+        -backend-config="region=$AWS_REGION"
+    - terraform destroy -auto-approve
+    
+    - echo "### Infrastructure Destroyed! 🗑️"
+    - echo "All SageMaker infrastructure has been destroyed."
+
+# Test deployment job (can be triggered manually for testing)
+test_deploy_infrastructure:
+  stage: deploy
+  extends: deploy_infrastructure
+  when: manual
+  rules:
+    - if: '$CI_COMMIT_BRANCH != "main"'
+
+test_deploy_sagemaker:
+  stage: deploy
+  extends: deploy_sagemaker
+  needs: ["test_deploy_infrastructure"]
+  when: manual
+  rules:
+    - if: '$CI_COMMIT_BRANCH != "main"'
